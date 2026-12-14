@@ -14,9 +14,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 	Log "github.com/zytzjx/anthenacmc/loggersys"
+)
+
+var (
+	VERSION = "26.12.14.0"
 )
 
 // DataDetect Data Detect
@@ -58,14 +63,35 @@ func (dd *DataDetect) AddMap2Other(ddother map[string]string) {
 
 // SyncDataDetect sync data
 type SyncDataDetect struct {
-	lock      *sync.RWMutex
-	IsRunning bool
-	detectHDD *DataDetect
+	lock                 *sync.RWMutex
+	IsRunning            bool
+	detectHDD            *DataDetect
+	inferVendorFromModel bool
 }
 
 // NewSyncDataDetect create data
 func NewSyncDataDetect() *SyncDataDetect {
 	return &SyncDataDetect{lock: new(sync.RWMutex), IsRunning: false, detectHDD: NewDataDetect()}
+}
+
+func longerModel(current, candidate string) string {
+	current = strings.TrimSpace(current)
+	candidate = strings.TrimSpace(candidate)
+	if utf8.RuneCountInString(candidate) > utf8.RuneCountInString(current) {
+		return candidate
+	}
+	return current
+}
+
+func (sdd *SyncDataDetect) updateNvmeVendor() {
+	if !sdd.inferVendorFromModel {
+		return
+	}
+	vendor, ok := Model2Vendor(sdd.detectHDD.Model)
+	sdd.detectHDD.Manufacture = vendor
+	if !ok {
+		Log.Log.Warnf("unable to infer NVME vendor from model %q", sdd.detectHDD.Model)
+	}
 }
 
 // SetRunning running
@@ -381,7 +407,9 @@ func MergeCalibration() {
 				okg = false
 			}
 			for k, v := range DetectData.dddetect {
+				v.lock.Lock()
 				if len(v.detectHDD.Serialno) == 0 {
+					v.lock.Unlock()
 					continue
 				}
 				sserno := v.detectHDD.Serialno
@@ -391,8 +419,19 @@ func MergeCalibration() {
 				if sLuID, ok = v.detectHDD.Otherinfo["LogicalUnitID"]; !ok {
 					sLuID = ""
 				}
-				if (oks && ((sserno != "" && Serial != "") && strings.HasPrefix(sserno, Serial) || strings.HasPrefix(Serial, sserno))) ||
+				serialMatch := oks && ((sserno != "" && Serial != "") && strings.HasPrefix(sserno, Serial) || strings.HasPrefix(Serial, sserno))
+				if strings.EqualFold(card["Protocol"], "NVMe") {
+					serialMatch = oks && strings.EqualFold(sserno, strings.Replace(Serial, "-", "", -1))
+				}
+				if serialMatch ||
 					(okg && ((GUID != "" && v.detectHDD.LuwwndevID != "" && sLuID != "") && strings.EqualFold(GUID, v.detectHDD.LuwwndevID) || strings.EqualFold(GUID, sLuID))) {
+					if strings.EqualFold(card["Protocol"], "NVMe") {
+						v.detectHDD.Model = longerModel(v.detectHDD.Model, card["Model"])
+						if strings.EqualFold(strings.TrimSpace(v.detectHDD.Manufacture), "NVMe") {
+							v.inferVendorFromModel = true
+						}
+						v.updateNvmeVendor()
+					}
 					if slot, ok := card["Slot"]; ok {
 						v.detectHDD.Calibration = fmt.Sprintf("%d_%s", index, slot)
 					}
@@ -413,6 +452,7 @@ func MergeCalibration() {
 				}
 				DetectData.dddetect[k] = v
 				WriteHDDInfo2DB(v.detectHDD)
+				v.lock.Unlock()
 			}
 
 		}
@@ -422,7 +462,7 @@ func MergeCalibration() {
 
 func main() {
 	Log.NewLogger("dseddetect")
-	verinfo := "version:21.12.9.0; author:Jeffery zhang"
+	verinfo := fmt.Sprintf("version:%s; author:Jeffery zhang", VERSION)
 	Log.Log.Info(verinfo)
 	fmt.Println(verinfo)
 	fmt.Println("http://localhost:12000/print")

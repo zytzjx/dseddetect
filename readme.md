@@ -1,4 +1,33 @@
+
+## Compile
+```
+# 用 UTC 时间，避免不同机器时区不一致
+go build -ldflags "-X main.Version=$(date -u +%y.%m.%d.%H%M)" -o dseddetect .
+
+# 同时去掉符号表和调试信息，减小体积
+go build -ldflags "-s -w -X main.Version=$(date +%y.%m.%d.%H%M)" -o dseddetect .
+
+# 设置多个变量
+go build -ldflags "-X main.Version=$(date +%y.%m.%d.%H%M) -X main.Commit=$(git rev-parse --short HEAD)" -o dseddetect .
+
+# 变量不在 main 包时，要写完整的 import 路径
+# go build -ldflags "-X github.com/you/proj/internal/ver.Version=$(date +%y.%m.%d.%H%M)" -o dseddetect .
+```
 ### Hard Drive Detect
+
+For Redis database 0 `producttype=NVME`, disk information is read with
+`smartctl /dev/sgX -i -H -T permissive`; other product types retain the
+existing `smartctl /dev/sdX -i -H` behavior. The same fields are populated,
+including `HD-health` and `Percentage used endurance indicator` in `otherinfo`.
+When health is OK or PASSED, the existing `-A` attribute read also runs on
+the selected device.
+NVME controllers are queried with `./storcli64 /cN show J` and per-slot
+`./storcli64 /cN/eE/sS show all J`; drive serial numbers are used to match
+smartctl disks to configured enclosure slots. The service must have permission
+to access the controller and disks.
+For NVME, the longest trimmed model from lsscsi, smartctl and storcli is used.
+When the reported manufacturer is `NVMe`, the model is used to infer the
+manufacturer; unrecognized models are reported as `Unknown`.
 
 #### Database 0:
   This is common data. for settings.

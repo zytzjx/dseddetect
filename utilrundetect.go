@@ -2,6 +2,9 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -34,12 +37,21 @@ var ingoreKeys = map[string]bool{
 
 // ReadDataFromSmartCtl Read Data From SmartCtl
 func (sdd *SyncDataDetect) ReadDataFromSmartCtl(wg *sync.WaitGroup) {
+	sdd.readDataFromSmartCtl(wg, GetProductType())
+}
+
+func (sdd *SyncDataDetect) readDataFromSmartCtl(wg *sync.WaitGroup, productType string) {
 	Log.Log.Info("ReadDataFromSmartCtl++")
 	defer wg.Done()
-	//sDevName string, hdinfo *DataDetect
 	sDevName := sdd.detectHDD.LinuxName
 	hdinfo := sdd.detectHDD
+	args := []string{sDevName, "-i", "-H"}
+	if productType == "NVME" {
+		sDevName = hdinfo.SGLibName
+		args = []string{sDevName, "-i", "-H", "-T", "permissive"}
+	}
 	if !strings.HasPrefix(sDevName, `/dev/`) {
+		Log.Log.Errorf("invalid smartctl device for product type %q: %q", productType, sDevName)
 		return
 	}
 	bOKDisk := false
@@ -53,15 +65,22 @@ func (sdd *SyncDataDetect) ReadDataFromSmartCtl(wg *sync.WaitGroup) {
 	sdd.lock.Lock()
 	defer sdd.lock.Unlock()
 
-	cmd := exec.Command("smartctl", sDevName, "-i", "-H")
+	if productType == "NVME" {
+		if strings.EqualFold(strings.TrimSpace(hdinfo.Manufacture), "NVMe") {
+			sdd.inferVendorFromModel = true
+		}
+		defer sdd.updateNvmeVendor()
+	}
+
+	cmd := exec.Command("smartctl", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		//log.Fatal(err)
 		Log.Log.Error(err)
+		return
 	}
 	if err := cmd.Start(); err != nil {
-		//log.Fatal(err)
 		Log.Log.Error(err)
+		return
 	}
 
 	timer := time.AfterFunc(300*time.Second, func() {
@@ -83,8 +102,15 @@ func (sdd *SyncDataDetect) ReadDataFromSmartCtl(wg *sync.WaitGroup) {
 				}
 				if strings.EqualFold("Vendor", keyvalue[0]) || strings.EqualFold("Model Family", keyvalue[0]) {
 					hdinfo.Manufacture = keyvalue[1]
+					if productType == "NVME" {
+						sdd.inferVendorFromModel = strings.EqualFold(strings.TrimSpace(keyvalue[1]), "NVMe")
+					}
 				} else if strings.EqualFold("Device Model", keyvalue[0]) || strings.EqualFold("Product", keyvalue[0]) {
-					hdinfo.Model = keyvalue[1]
+					if productType == "NVME" {
+						hdinfo.Model = longerModel(hdinfo.Model, keyvalue[1])
+					} else {
+						hdinfo.Model = keyvalue[1]
+					}
 				} else if strings.EqualFold("Serial Number", keyvalue[0]) {
 					hdinfo.Serialno = keyvalue[1]
 				} else if strings.EqualFold("LU WWN Device Id", keyvalue[0]) {
@@ -118,12 +144,15 @@ func (sdd *SyncDataDetect) ReadDataFromSmartCtl(wg *sync.WaitGroup) {
 				}
 			}
 		}
+		if err := scanner.Err(); err != nil {
+			Log.Log.Error(err)
+		}
 		done <- true
 	}()
 	<-done
-	if cmd.Wait() != nil {
+	if err := cmd.Wait(); err != nil {
 		fmt.Println("run smartctrl failed")
-		Log.Log.Error(fmt.Sprintf("run smartctrl failed (%v) -i -H", sDevName))
+		Log.Log.Errorf("run smartctl failed (%v): %v", args, err)
 	}
 
 	timer.Stop()
@@ -137,12 +166,12 @@ func (sdd *SyncDataDetect) ReadDataFromSmartCtl(wg *sync.WaitGroup) {
 		cmd = exec.Command("smartctl", sDevName, "-A")
 		stdout, err = cmd.StdoutPipe()
 		if err != nil {
-			//log.Fatal(err)
 			Log.Log.Error(err)
+			return
 		}
 		if err := cmd.Start(); err != nil {
-			//log.Fatal(err)
 			Log.Log.Error(err)
+			return
 		}
 
 		timer := time.AfterFunc(300*time.Second, func() {
@@ -185,6 +214,9 @@ func (sdd *SyncDataDetect) ReadDataFromSmartCtl(wg *sync.WaitGroup) {
 					}
 				}
 			}
+			if err := scanner.Err(); err != nil {
+				Log.Log.Error(err)
+			}
 			done <- true
 		}()
 		<-done
@@ -216,8 +248,9 @@ func waitTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 // RunListDisk run list disks
 func RunListDisk() {
 	Log.Log.Info("RunListDisk++")
+	productType := GetProductType()
 	lsscsipath := "lsscsi"
-	cmd := exec.Command(lsscsipath, "-s", "-g")
+	cmd := exec.Command(lsscsipath, "-s", "-g", "-N")
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -271,22 +304,27 @@ func RunListDisk() {
 					dddect.detectHDD.SGLibName = strings.Trim(diskinfos[7], " ")
 					dddect.detectHDD.Size = strings.Trim(diskinfos[8], " ")
 
-					if !strings.Contains(dddect.detectHDD.LinuxName, `/dev/`) {
+					if !strings.Contains(dddect.detectHDD.LinuxName, `/dev/`) &&
+						(productType != "NVME" || !strings.HasPrefix(dddect.detectHDD.SGLibName, `/dev/`)) {
 						continue
 					}
 					//hddchanged = true
 					DetectData.AddValue(ss, dddect)
 					wg.Add(1)
-					go dddect.ReadDataFromSmartCtl(&wg)
+					go dddect.readDataFromSmartCtl(&wg, productType)
 				}
 			} else {
 				if vv, ok := DetectData.Get(ss); ok {
 					if len(vv.detectHDD.UILabel) == 0 && len(vv.detectHDD.Otherinfo) == 0 {
 						wg.Add(1)
-						go vv.ReadDataFromSmartCtl(&wg)
+						go vv.readDataFromSmartCtl(&wg, productType)
 					}
 				}
 			}
+		}
+		if err := scanner.Err(); err != nil {
+			fmt.Println("read lsscsi output error: " + err.Error())
+			Log.Log.Error(err)
 		}
 		done <- true
 	}()
@@ -312,7 +350,7 @@ func RunListDisk() {
 		if err == nil {
 			for _, i := range cclist {
 				wg.Add(1)
-				go SASHDDinfo.RunCardInfo(i, &wg)
+				go SASHDDinfo.runCardInfo(i, &wg, productType)
 			}
 		}
 		for i := 0; i < 30; i++ {
@@ -418,18 +456,38 @@ func (sshm *SyncSASHDDMap) ClearReadFlag() {
 
 // RunCardInfo   get card info
 func (sshm *SyncSASHDDMap) RunCardInfo(index int, wg *sync.WaitGroup) {
+	sshm.runCardInfo(index, wg, GetProductType())
+}
+
+func (sshm *SyncSASHDDMap) runCardInfo(index int, wg *sync.WaitGroup, productType string) {
 	Log.Log.Info("RunCardInfo++")
 	defer wg.Done()
+
+	if productType == "NVME" {
+		disks, err := readNvmeCardInfo(index, "./storcli64")
+		if err != nil {
+			sshm.lock.Lock()
+			sshm.ReadStatus[index] = false
+			sshm.lock.Unlock()
+			Log.Log.Errorf("read NVME controller %d: %v", index, err)
+			return
+		}
+		sshm.lock.Lock()
+		sshm.SASHDDMapData[index] = disks
+		sshm.ReadStatus[index] = true
+		sshm.lock.Unlock()
+		return
+	}
 
 	cmd := exec.Command("./sas2ircu", strconv.Itoa(index), "DISPLAY")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		//log.Fatal(err)
 		Log.Log.Error(err)
+		return
 	}
 	if err := cmd.Start(); err != nil {
-		//log.Fatal(err)
 		Log.Log.Error(err)
+		return
 	}
 
 	timer := time.AfterFunc(600*time.Second, func() {
@@ -446,6 +504,9 @@ func (sshm *SyncSASHDDMap) RunCardInfo(index int, wg *sync.WaitGroup) {
 			Log.Log.Info(ss)
 			dynaArr = append(dynaArr, ss)
 		}
+		if err := scanner.Err(); err != nil {
+			Log.Log.Errorf("failed to read sas2ircu output at index (%d): %v", index, err)
+		}
 		done <- true
 	}()
 	<-done
@@ -461,4 +522,171 @@ func (sshm *SyncSASHDDMap) RunCardInfo(index int, wg *sync.WaitGroup) {
 		sshm.SASHDDMapData[index] = parseLsiData(dynaArr)
 		sshm.ReadStatus[index] = true
 	}
+}
+
+func parseStorcliResponse(output string, index int) (json.RawMessage, error) {
+	var result struct {
+		Controllers []struct {
+			Status struct {
+				Controller  *int   `json:"Controller"`
+				Status      string `json:"Status"`
+				Description string `json:"Description"`
+			} `json:"Command Status"`
+			Data json.RawMessage `json:"Response Data"`
+		} `json:"Controllers"`
+	}
+	if err := json.Unmarshal([]byte(output), &result); err != nil {
+		return nil, fmt.Errorf("invalid storcli JSON: %w", err)
+	}
+	if len(result.Controllers) != 1 {
+		return nil, fmt.Errorf("expected one controller response, got %d", len(result.Controllers))
+	}
+	controller := result.Controllers[0]
+	if controller.Status.Status != "Success" {
+		return nil, fmt.Errorf("storcli status %q: %s", controller.Status.Status, controller.Status.Description)
+	}
+	if controller.Status.Controller == nil || *controller.Status.Controller != index {
+		return nil, fmt.Errorf("missing or unexpected controller index, expected %d", index)
+	}
+	if len(controller.Data) == 0 || string(controller.Data) == "null" {
+		return nil, errors.New("missing storcli response data")
+	}
+	return controller.Data, nil
+}
+
+func parseNvmeSlots(output string, index int) ([]map[string]string, error) {
+	data, err := parseStorcliResponse(output, index)
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Count *int `json:"Physical Drives"`
+		Disks []struct {
+			Slot      string `json:"EID:Slt"`
+			State     string `json:"State"`
+			Size      string `json:"Size"`
+			Protocol  string `json:"Intf"`
+			DriveType string `json:"Med"`
+			Model     string `json:"Model"`
+		} `json:"PD LIST"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return nil, fmt.Errorf("invalid physical drive data: %w", err)
+	}
+	if response.Count == nil || *response.Count < 0 {
+		return nil, errors.New("missing or invalid physical drive count")
+	}
+	if len(response.Disks) != *response.Count {
+		return nil, fmt.Errorf("physical drive count mismatch: reported %d, parsed %d", *response.Count, len(response.Disks))
+	}
+	disks := make([]map[string]string, 0, len(response.Disks))
+	seen := make(map[string]bool)
+	for _, entry := range response.Disks {
+		slot := strings.Split(entry.Slot, ":")
+		if len(slot) != 2 {
+			return nil, fmt.Errorf("invalid enclosure and slot: %q", entry.Slot)
+		}
+		for _, number := range slot {
+			n, err := strconv.Atoi(number)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("invalid enclosure and slot: %q", entry.Slot)
+			}
+		}
+		if seen[entry.Slot] {
+			return nil, fmt.Errorf("duplicate enclosure and slot: %q", entry.Slot)
+		}
+		seen[entry.Slot] = true
+		if entry.State == "" || entry.Size == "" || entry.Protocol == "" || entry.DriveType == "" || entry.Model == "" {
+			return nil, fmt.Errorf("missing physical drive fields for slot %q", entry.Slot)
+		}
+		disks = append(disks, map[string]string{
+			"Enclosure": slot[0],
+			"Slot":      entry.Slot,
+			"State":     entry.State,
+			"Size":      entry.Size,
+			"Protocol":  entry.Protocol,
+			"DriveType": entry.DriveType,
+			"Model":     entry.Model,
+		})
+	}
+	return disks, nil
+}
+
+func parseNvmeDriveDetails(output string, index int, target string, disk map[string]string) error {
+	data, err := parseStorcliResponse(output, index)
+	if err != nil {
+		return err
+	}
+	var response map[string]json.RawMessage
+	if err := json.Unmarshal(data, &response); err != nil {
+		return fmt.Errorf("invalid drive response: %w", err)
+	}
+	detailsKey := "Drive " + target + " - Detailed Information"
+	var details map[string]json.RawMessage
+	if err := json.Unmarshal(response[detailsKey], &details); err != nil {
+		return fmt.Errorf("missing or invalid %s: %w", detailsKey, err)
+	}
+	attributesKey := "Drive " + target + " Device attributes"
+	var attributes struct {
+		Serial       string `json:"SN"`
+		Manufacturer string `json:"Manufacturer Id"`
+		Model        string `json:"Model Number"`
+		Firmware     string `json:"Firmware Revision"`
+	}
+	if err := json.Unmarshal(details[attributesKey], &attributes); err != nil {
+		return fmt.Errorf("missing or invalid %s: %w", attributesKey, err)
+	}
+	serial := strings.TrimSpace(attributes.Serial)
+	if serial == "" {
+		return errors.New("missing drive serial number")
+	}
+	disk["Serial"] = serial
+	if attributes.Manufacturer != "" {
+		disk["Manufacturer"] = strings.TrimSpace(attributes.Manufacturer)
+	}
+	disk["Model"] = longerModel(disk["Model"], attributes.Model)
+	if attributes.Firmware != "" {
+		disk["Firmware"] = strings.TrimSpace(attributes.Firmware)
+	}
+	return nil
+}
+
+func readNvmeCardInfo(index int, executable string) ([]map[string]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Second)
+	defer cancel()
+	run := func(target string, args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, executable, append([]string{target}, args...)...)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("storcli %s: %w: %s", target, err, strings.TrimSpace(string(output)))
+		}
+		return string(output), nil
+	}
+	controller := fmt.Sprintf("/c%d", index)
+	output, err := run(controller, "show", "J")
+	if err != nil {
+		return nil, err
+	}
+	disks, err := parseNvmeSlots(output, index)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", controller, err)
+	}
+	serials := make(map[string]bool)
+	for _, disk := range disks {
+		slot := strings.Split(disk["Slot"], ":")
+		target := fmt.Sprintf("%s/e%s/s%s", controller, slot[0], slot[1])
+		output, err = run(target, "show", "all", "J")
+		if err != nil {
+			return nil, err
+		}
+		if err := parseNvmeDriveDetails(output, index, target, disk); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", target, err)
+		}
+		serial := strings.ToUpper(strings.ReplaceAll(disk["Serial"], "-", ""))
+		if serials[serial] {
+			return nil, fmt.Errorf("duplicate serial number for %s", target)
+		}
+		serials[serial] = true
+	}
+	return disks, nil
 }

@@ -76,6 +76,9 @@ func TestHardDiskMap(t *testing.T) {
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("failed to read disklist.txt: %v", err)
+	}
 
 	// add info to
 	diskinfo, err := os.Open("disksinfo.txt")
@@ -97,6 +100,9 @@ func TestHardDiskMap(t *testing.T) {
 
 		}
 
+	}
+	if err := scannerInfo.Err(); err != nil {
+		t.Fatalf("failed to read disksinfo.txt: %v", err)
 	}
 
 }

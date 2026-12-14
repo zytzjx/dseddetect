@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+	<mapconf value="0;1">
+		<add key="0_0:4" value="label1"/>
+	  	<add key="0_0:6" value="label2"/>
+	  	<add key="0_0:8" value="label3"/>
+	  	<add key="0_0:10" value="label4"/>
+	  	<add key="1_0:4" value="label5"/>
+	  	<add key="1_0:6" value="label6"/>
+	  	<add key="1_0:8" value="label7"/>
+	  	<add key="1_0:10" value="label8"/>
+	</mapconf>
+</configuration>

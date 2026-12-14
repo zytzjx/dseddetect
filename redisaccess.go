@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -18,10 +19,12 @@ var rdb = redis.NewClient(&redis.Options{
 })
 var clients map[int]*redis.Client
 
-// GetProductType return lite or DSED
+// GetProductType return lite or DSED, nvme
 func GetProductType() string {
-	stype := "DSED"
-	stype, _ = rdb.Get(ctx, "producttype").Result()
+	stype, err := rdb.Get(ctx, "producttype").Result()
+	if err != nil && err != redis.Nil {
+		log.Printf("read producttype from Redis: %v", err)
+	}
 	return stype
 }
 
@@ -42,7 +45,7 @@ func CreateRedisPool(count int) (map[int]*redis.Client, error) {
 	return clients, nil
 }
 
-//SetLabelCount set label count
+// SetLabelCount set label count
 func SetLabelCount(labelcnt int) error {
 	return rdb.Set(ctx, "labelcnt", labelcnt, 0).Err()
 }
@@ -85,11 +88,11 @@ func GetTransaction(label int) (map[string]string, error) {
 		return nil, errors.New("not found label")
 	}
 	result, err := client.HGetAll(ctx, "transaction").Result()
-	if err != nil {
-		return nil, err
-	}
 	if err == redis.Nil {
 		return map[string]string{}, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	return result, nil
 }

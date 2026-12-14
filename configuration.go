@@ -2,10 +2,11 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -77,7 +78,10 @@ func LoadConfigXML() {
 
 	appconfName := "appconf.xml"
 	sType := GetProductType()
-	if sType != "" && sType != "DSED" {
+	if sType == "NVME" {
+		appconfName = fmt.Sprintf("appconf_%s.xml", sType)
+		calibrationports = 8
+	} else if sType != "" && sType != "DSED" {
 		appconfName = fmt.Sprintf("appconf_%s.xml", sType)
 	}
 
@@ -91,7 +95,7 @@ func LoadConfigXML() {
 	}
 	defer xmlFile.Close()
 
-	b, err := ioutil.ReadAll(xmlFile)
+	b, err := io.ReadAll(xmlFile)
 	if err != nil {
 		log.Fatal(err)
 		return
@@ -102,6 +106,28 @@ func LoadConfigXML() {
 		fmt.Println(err)
 	}
 	fmt.Println(configxmldata)
+	if sType == "NVME" {
+		nvme, err := RunNvmeCardList()
+		if err != nil {
+			fmt.Println("Error running NVME card list:", err)
+		} else {
+			if len(nvme) > 0 {
+				calibrationports = len(nvme) * 4
+				configxmldata.Conf.CardList = ""
+				for i := 0; i < len(nvme); i++ {
+					if i > 0 {
+						configxmldata.Conf.CardList += ";"
+					}
+					configxmldata.Conf.CardList += strconv.Itoa(i)
+				}
+				SetLabelCount(calibrationports)
+				fmt.Println("NVME card list:", nvme)
+			} else {
+				fmt.Println("No NVME cards found")
+			}
+		}
+		return
+	}
 	calibrationports = len(configxmldata.Conf.PortMap)
 	RunCardList()
 	SetLabelCount(calibrationports)
@@ -134,6 +160,9 @@ func RunCardList() {
 				cnt++
 			}
 		}
+		if err := scanner.Err(); err != nil {
+			fmt.Println("scan sas2ircu output failed:", err)
+		}
 		done <- true
 	}()
 	<-done
@@ -147,4 +176,100 @@ func RunCardList() {
 	}
 	timer.Stop()
 
+}
+
+type NvmeController struct {
+	Index       int
+	Model       string
+	AdapterType string
+	VendorID    string
+	DeviceID    string
+	SubVendorID string
+	SubDeviceID string
+	PCIAddress  string
+}
+
+func parseNvmeCardList(output io.Reader) ([]NvmeController, error) {
+	scanner := bufio.NewScanner(output)
+	var controllers []NvmeController
+	count, status := -1, -1
+	inTable, tableFound, rowsStarted := false, false, false
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		switch {
+		case strings.HasPrefix(line, "Status Code ="):
+			value := strings.TrimSpace(strings.TrimPrefix(line, "Status Code ="))
+			var err error
+			status, err = strconv.Atoi(value)
+			if err != nil {
+				return nil, fmt.Errorf("invalid status code %q: %w", value, err)
+			}
+		case strings.HasPrefix(line, "Number of Controllers ="):
+			value := strings.TrimSpace(strings.TrimPrefix(line, "Number of Controllers ="))
+			var err error
+			count, err = strconv.Atoi(value)
+			if err != nil || count < 0 {
+				return nil, fmt.Errorf("invalid controller count %q", value)
+			}
+		case strings.Join(strings.Fields(line), " ") == "Ctl Model AdapterType VendId DevId SubVendId SubDevId PCI Address":
+			inTable, tableFound = true, true
+		case inTable && line != "" && strings.Trim(line, "-") == "":
+			if rowsStarted {
+				inTable = false
+			}
+		case inTable && line != "":
+			fields := strings.Fields(line)
+			if len(fields) < 8 {
+				return nil, fmt.Errorf("invalid controller row %q", line)
+			}
+			index, err := strconv.Atoi(fields[0])
+			if err != nil || index < 0 {
+				return nil, fmt.Errorf("invalid controller index in row %q", line)
+			}
+			n := len(fields)
+			controllers = append(controllers, NvmeController{
+				Index:       index,
+				Model:       strings.Join(fields[1:n-6], " "),
+				AdapterType: fields[n-6],
+				VendorID:    fields[n-5],
+				DeviceID:    fields[n-4],
+				SubVendorID: fields[n-3],
+				SubDeviceID: fields[n-2],
+				PCIAddress:  fields[n-1],
+			})
+			rowsStarted = true
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read controller list: %w", err)
+	}
+	if count < 0 {
+		return nil, errors.New("missing controller count")
+	}
+	if count == 0 && len(controllers) == 0 {
+		return controllers, nil
+	}
+	if status != 0 {
+		return nil, fmt.Errorf("storcli status code: %d", status)
+	}
+	if count > 0 && !tableFound {
+		return nil, errors.New("missing controller table")
+	}
+	if len(controllers) != count {
+		return nil, fmt.Errorf("controller count mismatch: expected %d, got %d", count, len(controllers))
+	}
+	return controllers, nil
+}
+
+func RunNvmeCardList() ([]NvmeController, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sudo", "-S", "-p", "", "./storcli64", "show")
+	cmd.Stdin = strings.NewReader("fd123\n")
+	output, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("run storcli64 show: %w", err)
+	}
+	return parseNvmeCardList(strings.NewReader(string(output)))
 }
