@@ -245,6 +245,117 @@ func waitTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 	}
 }
 
+func diskEventAction(line string) (string, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 4 || !strings.HasPrefix(fields[0], "KERNEL[") || fields[len(fields)-1] != "(block)" {
+		return "", false
+	}
+	action := strings.ToLower(fields[1])
+	if action != "add" && action != "remove" {
+		return "", false
+	}
+	return action, true
+}
+
+func detectDiskChanges() {
+	RunListDisk()
+	MergeCalibration()
+	SetDisconnected()
+}
+
+func runDiskMonitor(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, "udevadm", "monitor", "-k", "--subsystem-match=block")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("open udevadm monitor output: %w", err)
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start udevadm monitor: %w", err)
+	}
+
+	events := make(chan struct{}, 1)
+	scanDone := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			if _, ok := diskEventAction(scanner.Text()); ok {
+				select {
+				case events <- struct{}{}:
+				default:
+				}
+			}
+		}
+		scanDone <- scanner.Err()
+	}()
+
+	var debounceTimer *time.Timer
+	var debounce <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			if debounceTimer != nil {
+				debounceTimer.Stop()
+			}
+			<-scanDone
+			_ = cmd.Wait()
+			return ctx.Err()
+		case <-events:
+			if debounceTimer == nil {
+				debounceTimer = time.NewTimer(time.Second)
+			} else {
+				if !debounceTimer.Stop() {
+					select {
+					case <-debounceTimer.C:
+					default:
+					}
+				}
+				debounceTimer.Reset(time.Second)
+			}
+			debounce = debounceTimer.C
+		case <-debounce:
+			debounce = nil
+			detectDiskChanges()
+		case scanErr := <-scanDone:
+			pendingEvent := debounce != nil
+			select {
+			case <-events:
+				pendingEvent = true
+			default:
+			}
+			if pendingEvent {
+				if debounceTimer != nil {
+					debounceTimer.Stop()
+				}
+				detectDiskChanges()
+			}
+			waitErr := cmd.Wait()
+			if scanErr != nil {
+				return fmt.Errorf("read udevadm monitor output: %w", scanErr)
+			}
+			if waitErr != nil {
+				return fmt.Errorf("udevadm monitor failed: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+			}
+			return fmt.Errorf("udevadm monitor exited unexpectedly")
+		}
+	}
+}
+
+func watchDiskEvents(ctx context.Context) {
+	detectDiskChanges()
+	for ctx.Err() == nil {
+		if err := runDiskMonitor(ctx); err != nil && ctx.Err() == nil {
+			Log.Log.Errorf("disk event monitor failed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
 // RunListDisk run list disks
 func RunListDisk() {
 	Log.Log.Info("RunListDisk++")

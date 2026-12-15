@@ -15,6 +15,11 @@ go build -ldflags "-X main.Version=$(date +%y.%m.%d.%H%M) -X main.Commit=$(git r
 ```
 ### Hard Drive Detect
 
+The service scans disks once at startup, then runs detection only after a kernel
+block-device add or remove event from
+`udevadm monitor -k --subsystem-match=block`. The legacy `-interval` option is
+accepted for compatibility but no longer causes periodic scans.
+
 For Redis database 0 `producttype=NVME`, disk information is read with
 `smartctl /dev/sgX -i -H -T permissive`; other product types retain the
 existing `smartctl /dev/sdX -i -H` behavior. The same fields are populated,

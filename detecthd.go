@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -468,22 +469,14 @@ func main() {
 	fmt.Println("http://localhost:12000/print")
 	fmt.Println("http://localhost:12000/labels")
 	fmt.Println("http://localhost:12000/print/{[0-9]+}")
-	nDelay := flag.Int("interval", 10, "interval run check disk.")
+	flag.Int("interval", 10, "deprecated; disk checks are triggered by udev block events")
 	flag.Parse()
 
 	LoadConfigXML()
 	CreateRedisPool(calibrationports)
-	go func() {
-		for {
-			RunListDisk()
-
-			MergeCalibration()
-			//fmt.Println("interval:", *nDelay)
-			SetDisconnected()
-
-			time.Sleep(time.Duration(*nDelay) * time.Second)
-		}
-	}()
+	monitorCtx, stopMonitor := context.WithCancel(context.Background())
+	defer stopMonitor()
+	go watchDiskEvents(monitorCtx)
 
 	time.Sleep(20 * time.Second)
 
@@ -511,21 +504,20 @@ func main() {
 	}()
 
 	c := make(chan os.Signal, 1)
-	// We'll accept graceful shutdowns when quit via SIGINT (Ctrl+C)
-	// SIGKILL, SIGQUIT or SIGTERM (Ctrl+/) will not be caught.
-	signal.Notify(c, os.Interrupt)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 
 	// Block until we receive our signal.
 	<-c
+	stopMonitor()
 
 	// Create a deadline to wait for.
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-	defer cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer shutdownCancel()
 	// Doesn't block if no connections, but will otherwise wait
 	// until the timeout deadline.
-	srv.Shutdown(ctx)
+	srv.Shutdown(shutdownCtx)
 	// Optionally, you could run srv.Shutdown in a goroutine and block on
-	// <-ctx.Done() if your application should wait for other services
+	// <-shutdownCtx.Done() if your application should wait for other services
 	// to finalize based on context cancellation.
 	log.Println("shutting down")
 	Log.Log.Info("shutting down")

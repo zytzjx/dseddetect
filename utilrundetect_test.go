@@ -14,6 +14,26 @@ import (
 	Log "github.com/zytzjx/anthenacmc/loggersys"
 )
 
+func TestDiskEventAction(t *testing.T) {
+	for _, tt := range []struct {
+		line      string
+		want      string
+		wantFound bool
+	}{
+		{"KERNEL[123.456] add /devices/pci0000:00/block/sda (block)", "add", true},
+		{"KERNEL[123.456] remove /devices/pci0000:00/block/sda (block)", "remove", true},
+		{"KERNEL[123.456] change /devices/pci0000:00/block/sda (block)", "", false},
+		{"UDEV[123.456] add /devices/pci0000:00/block/sda (block)", "", false},
+		{"KERNEL[123.456] add /devices/pci0000:00/net/eth0 (net)", "", false},
+		{"monitor will print the received events", "", false},
+	} {
+		got, found := diskEventAction(tt.line)
+		if got != tt.want || found != tt.wantFound {
+			t.Errorf("diskEventAction(%q) = (%q, %t), want (%q, %t)", tt.line, got, found, tt.want, tt.wantFound)
+		}
+	}
+}
+
 func TestReadDataFromSmartCtlProductTypes(t *testing.T) {
 	dir := t.TempDir()
 	script := `#!/bin/sh
